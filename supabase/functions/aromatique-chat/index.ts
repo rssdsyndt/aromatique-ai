@@ -282,6 +282,14 @@ async function recommend(req: Request, messages: Msg[], payload: Record<string, 
   const supabase = createSupabaseClientForRequest(req);
   const assignment = await resolveSessionCondition(supabase, payload);
 
+  // Rekomendasi terkunci: selama partisipan belum menambah pesan sejak batch
+  // terakhir dibuat, batch itu yang dikembalikan apa adanya, termasuk teks
+  // penjelasannya. Tanpa ini, setiap klik "Lihat Rekomendasi" membuat batch
+  // baru yang mengecualikan produk sebelumnya, sehingga produknya berganti
+  // padahal preferensi yang diceritakan sama sekali tidak berubah.
+  const locked = await findLockedRecommendationBatch(supabase, assignment.conversationId);
+  if (locked) return jsonResponse(locked);
+
   const { data: products, error: productError } = await supabase
     .from("products")
     .select("product_id,kgat_product_id,product_name,visual_note,revolutionize,main_accords,olfactory_family,meaning,data_quality,accords,visual_notes")
@@ -346,6 +354,7 @@ async function recommend(req: Request, messages: Msg[], payload: Record<string, 
     explanation_payload: gptExplanation.payload,
     recommendation_id: recommendationId,
     excluded_product_ids: Array.from(excludedProductIds),
+    reused: false,
   });
 }
 
@@ -1030,6 +1039,53 @@ async function persistRecommendationBatch(
 
   if (error) throw error;
   return stringValue(data?.id);
+}
+
+// Mengembalikan batch terakhir bila belum ada pesan user yang masuk setelah
+// batch itu dibuat, atau null bila rekomendasi memang perlu dibuat ulang.
+// Waktu pembanding sama-sama berasal dari now() di database, jadi tidak
+// terpengaruh jam perangkat partisipan.
+async function findLockedRecommendationBatch(supabase: SupabaseClient, conversationId: string | null) {
+  if (!conversationId) return null;
+
+  const { data: batch, error: batchError } = await supabase
+    .from("recommendations")
+    .select("id,batch_index,products,recommendations,summary,explanation_type,recommendation_engine,model_version,prompt_name,prompt_version,llm_model,explanation_payload,created_at")
+    .eq("conversation_id", conversationId)
+    .order("batch_index", { ascending: false })
+    .limit(1)
+    .maybeSingle();
+  if (batchError) throw batchError;
+  if (!batch) return null;
+
+  const { data: newerMessage, error: messageError } = await supabase
+    .from("messages")
+    .select("id")
+    .eq("conversation_id", conversationId)
+    .eq("role", "user")
+    .gt("created_at", batch.created_at)
+    .limit(1)
+    .maybeSingle();
+  if (messageError) throw messageError;
+  if (newerMessage) return null;
+
+  const recommendations = batch.recommendations ?? batch.products ?? [];
+  return {
+    recommendations,
+    products: recommendations,
+    summary: batch.summary,
+    recommendation_engine: batch.recommendation_engine ?? RECOMMENDATION_ENGINE,
+    model_version: batch.model_version ?? MODEL_VERSION,
+    condition: batch.explanation_type,
+    explanation_type: batch.explanation_type,
+    prompt_name: batch.prompt_name,
+    prompt_version: batch.prompt_version,
+    llm_model: batch.llm_model,
+    explanation_payload: batch.explanation_payload,
+    recommendation_id: batch.id,
+    batch_index: batch.batch_index,
+    reused: true,
+  };
 }
 
 async function resolveBatchIndex(supabase: SupabaseClient, conversationId: string, value: unknown) {

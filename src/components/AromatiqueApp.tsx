@@ -348,6 +348,9 @@ export default function AromatiqueApp() {
   const [startingConversation, setStartingConversation] = useState(false);
   const [generatingRecs, setGeneratingRecs] = useState(false);
   const [recs, setRecs] = useState<RecBatch[]>([]);
+  // Jumlah pesan user saat batch rekomendasi terakhir dibuat. Selama jumlahnya
+  // belum bertambah, rekomendasi dianggap terkunci dan tidak dibuat ulang.
+  const [recsUserMsgCount, setRecsUserMsgCount] = useState<number | null>(null);
   const [history, setHistory] = useState<{ id: string; title: string; created_at: string }[]>([]);
   const [feedback, setFeedback] = useState<Record<string, number>>({});
   const [submittingFeedback, setSubmittingFeedback] = useState(false);
@@ -469,6 +472,7 @@ export default function AromatiqueApp() {
     setConvId(null);
     setMessages([]);
     setRecs([]);
+    setRecsUserMsgCount(null);
     // Jawaban kuesioner sebelumnya ikut dibuang. Tanpa ini, percakapan baru
     // mewarisi kedelapan jawaban lama dalam keadaan sudah lengkap, sehingga
     // partisipan bisa mengirim ulang jawaban basi untuk percakapan yang berbeda.
@@ -509,8 +513,10 @@ export default function AromatiqueApp() {
     const [{ data: conv }, { data: msgs }, { data: rs }] = await Promise.all([
       supabase.from("conversations").select("condition").eq("id", id).single(),
       supabase.from("messages").select("role,content,created_at").eq("conversation_id", id).order("created_at"),
-      supabase.from("recommendations").select("batch_index,products,recommendations,summary,explanation_type,recommendation_engine,model_version,prompt_name,prompt_version,llm_model,explanation_payload").eq("conversation_id", id).order("batch_index"),
+      supabase.from("recommendations").select("batch_index,products,recommendations,summary,explanation_type,recommendation_engine,model_version,prompt_name,prompt_version,llm_model,explanation_payload,created_at").eq("conversation_id", id).order("batch_index"),
     ]);
+    const latestRecAt = rs?.length ? Date.parse(rs[rs.length - 1].created_at) : null;
+    setRecsUserMsgCount(latestRecAt === null ? null : (msgs ?? []).filter(m => m.role === "user" && Date.parse(m.created_at) <= latestRecAt).length);
     const loadedMessages = (msgs ?? []).map(m => ({ role: m.role as "user" | "assistant", content: m.content }));
     setMessages(loadedMessages);
     setFamiliarity(detectFamiliarity(loadedMessages));
@@ -687,6 +693,13 @@ export default function AromatiqueApp() {
       toast("Yuk lakukan percakapan terlebih dahulu agar kami bisa merekomendasikan parfum yang paling cocok untukmu ✨");
       return;
     }
+    // Belum ada pesan baru sejak rekomendasi terakhir: tampilkan yang sama.
+    const userMsgTotal = messages.filter(m => m.role === "user").length;
+    if (recs.length > 0 && recsUserMsgCount === userMsgTotal) {
+      setView("recs");
+      setShowSatisfied(false);
+      return;
+    }
     setLoading(true);
     setGeneratingRecs(true);
     try {
@@ -710,8 +723,12 @@ export default function AromatiqueApp() {
       const explanationType = (data.condition ?? data.explanation_type ?? condition) as Condition;
       const modelVersion = data.model_version ?? MODEL_VERSION;
       const recommendationEngine = data.recommendation_engine ?? RECOMMENDATION_ENGINE;
+      // Server juga menjaga kunci ini (misalnya saat state di tab ini tertinggal);
+      // batch yang dikembalikan ulang menggantikan salinannya, bukan ditambahkan.
+      const reused = data.reused === true;
+      const batchIndex = typeof data.batch_index === "number" ? data.batch_index : newBatch;
       const batch: RecBatch = {
-        batch_index: newBatch,
+        batch_index: batchIndex,
         products,
         summary: data.summary,
         explanation_type: explanationType,
@@ -722,8 +739,9 @@ export default function AromatiqueApp() {
         llm_model: data.llm_model,
         explanation_payload: data.explanation_payload,
       };
-      const newRecs = [...recs, batch];
+      const newRecs = reused ? [...recs.filter(b => b.batch_index !== batchIndex), batch] : [...recs, batch];
       setRecs(newRecs);
+      setRecsUserMsgCount(userMsgTotal);
       setCondition(explanationType);
       setView("recs");
       setShowSatisfied(false);
