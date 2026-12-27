@@ -432,8 +432,15 @@ async function extractPreferencesWithGPT(messages: Msg[], products: ProductRow[]
   const key = Deno.env.get("OPENAI_API_KEY");
   if (!key) return null;
 
-  const userText = messages.filter((msg) => msg.role === "user").map((msg) => msg.content).join("\n").trim();
-  if (!userText) return null;
+  if (!messages.some((msg) => msg.role === "user" && msg.content.trim())) return null;
+
+  // Pertanyaan Aromatique AI ikut dikirim. Tanpa itu, jawaban pendek seperti
+  // "childish" atau "hangat" kehilangan maknanya: model tidak tahu apakah itu
+  // sesuatu yang disukai atau justru dihindari.
+  const transcript = messages
+    .filter((msg) => (msg.role === "user" || msg.role === "assistant") && msg.content.trim())
+    .map((msg) => `${msg.role === "user" ? "Pengguna" : "Aromatique AI"}: ${msg.content.trim()}`)
+    .join("\n");
 
   const vocabulary = Array.from(buildCatalogVocabulary(products)).slice(0, 260);
   const model = Deno.env.get("OPENAI_MODEL") ?? OPENAI_CHAT_MODEL;
@@ -445,28 +452,40 @@ async function extractPreferencesWithGPT(messages: Msg[], products: ProductRow[]
       messages: [
         {
           role: "system",
-          content:
-            "You extract fragrance preferences from Indonesian user messages. Return only valid JSON. Use concise fragrance terms. Do not invent product recommendations. Capture liked_terms, disliked_terms, occasion, style, intensity, time_of_use, and summary. Prefer terms from the provided Aromatique vocabulary.",
+          // Format keluaran sengaja hanya berupa deskripsi, tanpa nilai contoh.
+          // Versi sebelumnya memberi contoh sungguhan (fresh, floral, work,
+          // too sweet, ...) dan model sering menyalinnya mentah-mentah ke
+          // profil pengguna yang tidak pernah menyebutnya.
+          content: [
+            "You extract fragrance preferences from an Indonesian conversation between Aromatique AI and a user. Return only valid JSON.",
+            "Rules:",
+            "- Take preferences only from what the user says. Aromatique AI's questions and the options it lists are context for reading the user's answers, not preferences, unless the user picks or agrees with them.",
+            "- Read a short user reply as the answer to the question asked right before it. If Aromatique AI asks what the user wants to avoid and the user names something, it belongs in disliked_terms.",
+            "- liked_terms and disliked_terms: fragrance terms from aromatique_vocabulary. Translate moods, places, foods or drinks the user mentions into vocabulary terms only when the link is clear. Do not guess beyond that.",
+            "- occasion, style and time_of_use: short English words for what the user actually said.",
+            "- Leave any field the user did not talk about empty ([]), and set intensity to \"unknown\" if the user did not say. Never fill a field with generic or typical values.",
+            "- summary: one or two sentences in Bahasa Indonesia stating what the user said, adding nothing.",
+          ].join("\n"),
         },
         {
           role: "user",
           content: JSON.stringify({
-            schema: {
-              liked_terms: ["fresh", "floral"],
-              disliked_terms: ["too sweet"],
-              occasion: ["work"],
-              style: ["soft", "clean"],
-              intensity: "light | moderate | strong | unknown",
-              time_of_use: ["day"],
+            output_format: {
+              liked_terms: "array of strings",
+              disliked_terms: "array of strings",
+              occasion: "array of strings",
+              style: "array of strings",
+              intensity: "one of: light, moderate, strong, unknown",
+              time_of_use: "array of strings",
               summary: "string",
             },
             aromatique_vocabulary: vocabulary,
-            messages: userText,
+            conversation: transcript,
           }),
         },
       ],
       response_format: { type: "json_object" },
-      temperature: 0.1,
+      temperature: 0,
       max_tokens: 500,
     }),
   });

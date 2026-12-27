@@ -124,6 +124,48 @@ function setBrowserStorageItem(key: string, value: string) {
   }
 }
 
+function removeBrowserStorageItem(key: string) {
+  sessionStorageFallback.delete(key);
+  try {
+    window.localStorage.removeItem(key);
+  } catch {
+    // Lihat setBrowserStorageItem.
+  }
+}
+
+// Posisi partisipan di alur feedback, supaya muat ulang halaman membawanya
+// kembali ke pop-up "sudah mencium aroma" (atau ke kuesioner beserta jawaban
+// pop-up itu), bukan ke halaman awal atau ke kuesioner tanpa jawaban pop-up.
+const FEEDBACK_FLOW_KEY = "aromatique_feedback_flow_v1";
+type FeedbackFlow =
+  | { conversation_id: string; step: "smelled_prompt" }
+  | { conversation_id: string; step: "questionnaire"; smelled_fragrance: boolean };
+
+function readFeedbackFlow(): FeedbackFlow | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = getBrowserStorageItem(FEEDBACK_FLOW_KEY);
+    if (!raw) return null;
+    const flow = JSON.parse(raw) as Partial<FeedbackFlow> & { smelled_fragrance?: unknown };
+    if (typeof flow.conversation_id !== "string" || !flow.conversation_id) return null;
+    if (flow.step === "smelled_prompt") return { conversation_id: flow.conversation_id, step: "smelled_prompt" };
+    if (flow.step === "questionnaire" && typeof flow.smelled_fragrance === "boolean") {
+      return { conversation_id: flow.conversation_id, step: "questionnaire", smelled_fragrance: flow.smelled_fragrance };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function writeFeedbackFlow(flow: FeedbackFlow) {
+  setBrowserStorageItem(FEEDBACK_FLOW_KEY, JSON.stringify(flow));
+}
+
+function clearFeedbackFlow() {
+  removeBrowserStorageItem(FEEDBACK_FLOW_KEY);
+}
+
 function createSessionId() {
   const webCrypto = globalThis.crypto;
   if (typeof webCrypto?.randomUUID === "function") return webCrypto.randomUUID();
@@ -380,6 +422,7 @@ export default function AromatiqueApp() {
   // bukan lagi setelah kedelapan item dijawab.
   const [smelledFragrance, setSmelledFragrance] = useState<boolean | null>(null);
   const [showSmelledPrompt, setShowSmelledPrompt] = useState(false);
+  const [restoringFlow, setRestoringFlow] = useState(false);
   const [submittingFeedback, setSubmittingFeedback] = useState(false);
   const chatEndRef = useRef<HTMLDivElement>(null);
   const taRef = useRef<HTMLTextAreaElement>(null);
@@ -428,6 +471,8 @@ export default function AromatiqueApp() {
   useEffect(() => {
     const s = getSessionId();
     setSessionId(s);
+    const flow = readFeedbackFlow();
+    if (flow) void restoreFeedbackFlow(flow, s);
     const id = window.setTimeout(() => { void loadHistory(s); }, 300);
     return () => window.clearTimeout(id);
   }, []);
@@ -530,6 +575,7 @@ export default function AromatiqueApp() {
     setFeedback({});
     setSmelledFragrance(null);
     setShowSmelledPrompt(false);
+    clearFeedbackFlow();
     setSubmittingFeedback(false);
     fbResetTiming();
     setView("chat");
@@ -562,6 +608,7 @@ export default function AromatiqueApp() {
   }
 
   async function loadConversation(id: string) {
+    if (readFeedbackFlow()?.conversation_id !== id) clearFeedbackFlow();
     setConvId(id);
     const [{ data: conv }, { data: msgs }, { data: rs }] = await Promise.all([
       supabase.from("conversations").select("condition").eq("id", id).single(),
@@ -588,6 +635,33 @@ export default function AromatiqueApp() {
     })));
     setView("chat");
     setActiveNav("chat");
+    return rs?.length ?? 0;
+  }
+
+  async function restoreFeedbackFlow(flow: FeedbackFlow, activeSessionId: string) {
+    setRestoringFlow(true);
+    try {
+      const [{ data: conv }, { count, error: feedbackError }] = await Promise.all([
+        supabase.from("conversations").select("id").eq("id", flow.conversation_id).eq("session_id", activeSessionId).maybeSingle(),
+        supabase.from("feedback").select("id", { count: "exact", head: true }).eq("conversation_id", flow.conversation_id),
+      ]);
+      // Percakapan milik browser lain atau sudah punya feedback: tidak ada
+      // yang perlu dipulihkan.
+      if (!conv || feedbackError || (count ?? 0) > 0) { clearFeedbackFlow(); return; }
+      const batches = await loadConversation(flow.conversation_id);
+      if (batches === 0) { clearFeedbackFlow(); return; }
+      if (flow.step === "smelled_prompt") {
+        setView("recs");
+        setShowSmelledPrompt(true);
+      } else {
+        setSmelledFragrance(flow.smelled_fragrance);
+        setView("feedback");
+      }
+    } catch (error) {
+      console.error(error);
+    } finally {
+      setRestoringFlow(false);
+    }
   }
 
   async function streamAssistantReply(next: Msg[], extraPayload: Record<string, unknown> = {}) {
@@ -878,7 +952,13 @@ export default function AromatiqueApp() {
     };
   }
 
+  function openSmelledPrompt() {
+    if (convId) writeFeedbackFlow({ conversation_id: convId, step: "smelled_prompt" });
+    setShowSmelledPrompt(true);
+  }
+
   function answerSmelledPrompt(smelled: boolean) {
+    if (convId) writeFeedbackFlow({ conversation_id: convId, step: "questionnaire", smelled_fragrance: smelled });
     setSmelledFragrance(smelled);
     setShowSmelledPrompt(false);
     setView("feedback");
@@ -886,7 +966,7 @@ export default function AromatiqueApp() {
 
   async function submitFeedback() {
     if (Object.keys(feedback).length < totalFb) { toast.error("Mohon jawab semua pertanyaan"); return; }
-    if (smelledFragrance === null) { setShowSmelledPrompt(true); return; }
+    if (smelledFragrance === null) { openSmelledPrompt(); return; }
     if (!convId) return;
     if (submittingFeedback) return;
     setSubmittingFeedback(true);
@@ -913,6 +993,7 @@ export default function AromatiqueApp() {
       toast.error("Jawaban gagal tersimpan. Mohon coba kirim sekali lagi.");
       return;
     }
+    clearFeedbackFlow();
     setView("thanks");
   }
 
@@ -929,6 +1010,14 @@ export default function AromatiqueApp() {
     setInput(e.target.value);
     e.target.style.height = "auto";
     e.target.style.height = Math.min(e.target.scrollHeight, 120) + "px";
+  }
+
+  if (restoringFlow) {
+    return (
+      <div className="ambient-bg min-h-screen w-full flex items-center justify-center">
+        <p className="relative z-10 text-[14px] text-[#5b5553]" role="status">Memuat…</p>
+      </div>
+    );
   }
 
   // Welcome is fullscreen, no sidebar
@@ -1027,7 +1116,7 @@ export default function AromatiqueApp() {
             <RecsScreen
               recs={recs} showSatisfied={showSatisfied} setShowSatisfied={setShowSatisfied}
               onBack={() => setView("chat")} onContinue={() => setView("chat")}
-              onNew={beginConversation} onFeedback={() => setShowSmelledPrompt(true)}
+              onNew={beginConversation} onFeedback={openSmelledPrompt}
             />
           </Suspense>
         )}
