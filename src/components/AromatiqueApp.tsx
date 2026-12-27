@@ -88,6 +88,9 @@ type FeedbackEvent = {
 const SESSION_KEY = "aromatique_session_id";
 const CONSENT_KEY = "aromatique_consent_v1";
 const MODEL_VERSION = "kgat_baseline_epoch69_v1";
+// Pesan partisipan yang dibutuhkan sebelum rekomendasi boleh dibuat.
+// Jawaban tombol Pemula/Penggemar/Kolektor tidak dihitung.
+const MIN_USER_MESSAGES = 7;
 const RECOMMENDATION_ENGINE = "kgat_baseline";
 const FAMILIARITY_QUESTION = "Sebelum kita mulai, boleh aku tahu dulu — seberapa familiar\nkamu dengan dunia parfum?";
 const DEFAULT_GREETINGS: Record<Condition, string> = {
@@ -264,39 +267,59 @@ function sanitizeAssistantText(raw: string) {
   return text.trimEnd();
 }
 
+// Kuesioner versi 2 (skala 7 poin), menggantikan delapan butir versi 1 yang
+// berskala 5 poin. Kodenya sengaja baru, bukan T1/PI1 dan seterusnya: jawaban
+// versi 1 tetap tersimpan dengan kode lama, jadi memakai ulang kode itu akan
+// mencampur dua instrumen dan dua skala di kolom yang sama.
+const QUESTIONNAIRE_VERSION = 2;
+
 const FEEDBACK_GROUPS: { title: string; icon: string; items: { code: string; text: string }[] }[] = [
   {
     title: "Kepercayaan terhadap AI", icon: "psychology",
     items: [
-      { code: "T1", text: "Saya percaya ketiga parfum yang direkomendasikan sesuai dengan preferensi saya secara keseluruhan." },
-      { code: "T2", text: "Penjelasan chatbot membuat saya yakin sistem ini memahami kebutuhan saya." },
+      { code: "TR1", text: "Aromatique AI mampu memahami kebutuhan dan preferensi aroma saya." },
+      { code: "TR2", text: "Aromatique AI jujur dalam memberikan rekomendasi kepada saya." },
+      { code: "TR3", text: "Aromatique AI bertindak demi kepentingan terbaik saya." },
+      { code: "TR4", text: "Saya merasa nyaman mengandalkan Aromatique AI dalam memilih parfum." },
     ],
   },
   {
     title: "Niat Pembelian", icon: "trending_up",
     items: [
-      { code: "PI1", text: "Setelah membaca penjelasan dari chatbot, saya tertarik untuk membeli salah satu parfum yang direkomendasikan." },
-      { code: "PI2", text: "Saya kemungkinan besar akan mempertimbangkan membeli parfum ini setelah sesi ini." },
-    ],
-  },
-  {
-    title: "Kegunaan & Kepuasan", icon: "auto_awesome",
-    items: [
-      { code: "U1", text: "Penjelasan chatbot membantu saya memahami mengapa parfum ini cocok untuk saya." },
-      { code: "U2", text: "Penjelasan chatbot berguna untuk mendukung keputusan pembelian saya." },
-      { code: "S1", text: "Secara keseluruhan, saya puas dengan pengalaman menggunakan chatbot ini." },
-      { code: "S2", text: "Saya akan merekomendasikan chatbot ini kepada orang lain yang ingin memilih parfum." },
+      { code: "PIN1", text: "Kemungkinan saya membeli salah satu parfum yang direkomendasikan Aromatique AI tinggi." },
+      { code: "PIN2", text: "Saya akan mempertimbangkan untuk membeli salah satu parfum yang direkomendasikan Aromatique AI." },
+      { code: "PIN3", text: "Saya bersedia membeli salah satu parfum yang direkomendasikan Aromatique AI." },
+      { code: "PIN4", text: "Besar kemungkinan saya akan membeli salah satu parfum yang direkomendasikan Aromatique AI di kemudian hari." },
     ],
   },
 ];
 
-const SCALE = [
-  { v: 1, icon: "sentiment_very_dissatisfied", label: "Sangat Tidak Setuju" },
-  { v: 2, icon: "sentiment_dissatisfied", label: "Tidak Setuju" },
-  { v: 3, icon: "sentiment_neutral", label: "Netral" },
-  { v: 4, icon: "sentiment_satisfied", label: "Setuju" },
-  { v: 5, icon: "sentiment_very_satisfied", label: "Sangat Setuju" },
+// Tiap poin berupa wajah yang sama dengan mulut yang berubah rata dari
+// cemberut ke senyum lebar; alis sedih menandai poin 1 dan mata tersenyum
+// poin 7. Lingkarannya makin ungu ke arah setuju (bg/fg), sementara pilihan
+// yang diklik tetap memakai ungu penuh seperti sebelumnya.
+const FACE_OUTLINE = "M22 12a10 10 0 1 1-20 0a10 10 0 1 1 20 0";
+const FACE_EYES = ["M9 9.6h.01", "M15 9.6h.01"];
+
+const SCALE: { v: number; label: string; bg: string; fg: string; features: string[]; mouth: string; openMouth?: boolean }[] = [
+  { v: 1, label: "Sangat tidak setuju", bg: "#f5f3f6", fg: "#5b5553", features: ["M7.4 8.6 10.2 7.3", "M16.6 8.6 13.8 7.3", "M9 10.4h.01", "M15 10.4h.01"], mouth: "M8 16.8 Q12 9.4 16 16.8" },
+  { v: 2, label: "Tidak setuju", bg: "#f0ebf7", fg: "#5d5160", features: FACE_EYES, mouth: "M8 16.2 Q12 11.8 16 16.2" },
+  { v: 3, label: "Cukup tidak setuju", bg: "#ebe3f9", fg: "#604d6e", features: FACE_EYES, mouth: "M8.6 15.6 Q12 13.6 15.4 15.6" },
+  { v: 4, label: "Netral", bg: "#e5dafa", fg: "#62497c", features: FACE_EYES, mouth: "M8.6 15h6.8" },
+  { v: 5, label: "Cukup setuju", bg: "#dfd0fb", fg: "#65468b", features: FACE_EYES, mouth: "M8.6 14.4 Q12 16.4 15.4 14.4" },
+  { v: 6, label: "Setuju", bg: "#d9c7fc", fg: "#674299", features: FACE_EYES, mouth: "M8 13.8 Q12 18.4 16 13.8" },
+  { v: 7, label: "Sangat setuju", bg: "#d3bdfd", fg: "#6a3ea7", features: ["M7.8 10.2 Q9 8.4 10.2 10.2", "M13.8 10.2 Q15 8.4 16.2 10.2"], mouth: "M7.4 13.2 Q12 21.2 16.6 13.2 Z", openMouth: true },
 ];
+
+function ScaleFace({ point, className }: { point: (typeof SCALE)[number]; className?: string }) {
+  return (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" className={className}>
+      <path d={FACE_OUTLINE} />
+      {point.features.map(d => <path key={d} d={d} />)}
+      <path d={point.mouth} fill={point.openMouth ? "currentColor" : "none"} fillOpacity={0.25} />
+    </svg>
+  );
+}
 
 const ICONS: Record<string, LucideIcon> = {
   add: Plus,
@@ -353,6 +376,10 @@ export default function AromatiqueApp() {
   const [recsUserMsgCount, setRecsUserMsgCount] = useState<number | null>(null);
   const [history, setHistory] = useState<{ id: string; title: string; created_at: string }[]>([]);
   const [feedback, setFeedback] = useState<Record<string, number>>({});
+  // Ditanyakan lewat pop-up sebelum layar kuesioner dibuka (kuesioner v2),
+  // bukan lagi setelah kedelapan item dijawab.
+  const [smelledFragrance, setSmelledFragrance] = useState<boolean | null>(null);
+  const [showSmelledPrompt, setShowSmelledPrompt] = useState(false);
   const [submittingFeedback, setSubmittingFeedback] = useState(false);
   const chatEndRef = useRef<HTMLDivElement>(null);
   const taRef = useRef<HTMLTextAreaElement>(null);
@@ -406,6 +433,30 @@ export default function AromatiqueApp() {
   }, []);
   useEffect(() => { chatEndRef.current?.scrollIntoView({ behavior: "smooth" }); }, [messages]);
   useEffect(() => { if (typeof window !== "undefined") window.scrollTo({ top: 0, behavior: "auto" }); }, [view]);
+
+  // Di HP, keyboard yang muncul mengecilkan area tampilan tanpa mengecilkan
+  // halaman, lalu browser menggeser halaman ke atas sehingga header ikut
+  // terdorong keluar layar. Layar chat mengikuti visualViewport supaya header
+  // tetap di atas dan kotak ketik tepat di atas keyboard.
+  useEffect(() => {
+    if (view !== "chat" || typeof window === "undefined" || !window.visualViewport) return;
+    const vv = window.visualViewport;
+    const root = document.documentElement;
+    const sync = () => {
+      root.style.setProperty("--vvh", `${vv.height}px`);
+      root.style.setProperty("--vv-top", `${vv.offsetTop}px`);
+      if (window.scrollY !== 0) window.scrollTo(0, 0);
+    };
+    sync();
+    vv.addEventListener("resize", sync);
+    vv.addEventListener("scroll", sync);
+    return () => {
+      vv.removeEventListener("resize", sync);
+      vv.removeEventListener("scroll", sync);
+      root.style.removeProperty("--vvh");
+      root.style.removeProperty("--vv-top");
+    };
+  }, [view]);
 
   // Jam kuesioner: dimulai sekali saat layar feedback pertama dibuka, lalu
   // dijeda tiap partisipan meninggalkannya dan dilanjutkan saat kembali.
@@ -477,6 +528,8 @@ export default function AromatiqueApp() {
     // mewarisi kedelapan jawaban lama dalam keadaan sudah lengkap, sehingga
     // partisipan bisa mengirim ulang jawaban basi untuk percakapan yang berbeda.
     setFeedback({});
+    setSmelledFragrance(null);
+    setShowSmelledPrompt(false);
     setSubmittingFeedback(false);
     fbResetTiming();
     setView("chat");
@@ -688,7 +741,7 @@ export default function AromatiqueApp() {
   async function showRecommendations() {
     if (!convId) return;
     const userMsgs = messages.filter(m => m.role === "user" && !isFamiliarityOnlyMessage(m.content));
-    if (userMsgs.length === 0) {
+    if (userMsgs.length < MIN_USER_MESSAGES && recs.length === 0) {
       setShowHint(true);
       toast("Yuk lakukan percakapan terlebih dahulu agar kami bisa merekomendasikan parfum yang paling cocok untukmu ✨");
       return;
@@ -825,8 +878,15 @@ export default function AromatiqueApp() {
     };
   }
 
-  async function submitFeedback(smelledFragrance: boolean) {
+  function answerSmelledPrompt(smelled: boolean) {
+    setSmelledFragrance(smelled);
+    setShowSmelledPrompt(false);
+    setView("feedback");
+  }
+
+  async function submitFeedback() {
     if (Object.keys(feedback).length < totalFb) { toast.error("Mohon jawab semua pertanyaan"); return; }
+    if (smelledFragrance === null) { setShowSmelledPrompt(true); return; }
     if (!convId) return;
     if (submittingFeedback) return;
     setSubmittingFeedback(true);
@@ -834,11 +894,13 @@ export default function AromatiqueApp() {
     const { error } = await supabase.from("feedback").insert({
       conversation_id: convId,
       session_id: sessionId,
-      // Jawaban dialog konfirmasi ikut dititipkan ke `answers` supaya tabel
+      // Jawaban pop-up "sudah mencium aroma" ikut dititipkan ke `answers` supaya tabel
       // feedback tidak perlu kolom tambahan. Sengaja tidak disimpan di state
       // `feedback`: pengecekan kelengkapan menghitung jumlah key di sana dan
       // mengharapkan tepat delapan item Likert.
-      answers: { ...feedback, smelled_fragrance: smelledFragrance },
+      // questionnaire_version dan scale_points membedakan jawaban ini dari
+      // versi 1 (tanpa kedua key ini, skala 5 poin) saat dianalisis.
+      answers: { ...feedback, smelled_fragrance: smelledFragrance, questionnaire_version: QUESTIONNAIRE_VERSION, scale_points: SCALE.length },
       explanation_type: latest?.explanation_type ?? condition,
       model_version: latest?.model_version ?? MODEL_VERSION,
       response_times: fbBuildResponseTimes(),
@@ -856,7 +918,9 @@ export default function AromatiqueApp() {
 
   const userMsgCount = messages.filter(m => m.role === "user" && !isFamiliarityOnlyMessage(m.content)).length;
   const isBusy = loading || startingConversation;
-  const recBtnActive = userMsgCount > 0 && !isBusy;
+  // Rekomendasi yang sudah ada tetap bisa dibuka lagi, misalnya pada
+  // percakapan lama yang dimuat ulang dari riwayat.
+  const recBtnActive = (userMsgCount >= MIN_USER_MESSAGES || recs.length > 0) && !isBusy;
   const sendActive = input.trim().length > 0 && !isBusy;
   const fbAnswered = Object.keys(feedback).length;
   const fbReady = fbAnswered === totalFb;
@@ -878,7 +942,10 @@ export default function AromatiqueApp() {
   }
 
   return (
-    <div className={`ambient-bg w-full flex relative ${view === "chat" ? "chat-viewport-shell overflow-hidden" : "min-h-screen"}`}>
+    <div
+      className={`ambient-bg w-full flex relative ${view === "chat" ? "chat-viewport-shell overflow-hidden" : "min-h-screen"}`}
+      style={view === "chat" ? { position: "fixed", top: 0, left: 0, right: 0, transform: "translateY(var(--vv-top, 0px))" } : undefined}
+    >
       {/* Sidebar */}
       <aside className={`${sidebarOpen ? "translate-x-0 lg:w-72" : "-translate-x-full lg:w-0"} transition-[transform,width] duration-300 flex flex-col fixed lg:sticky left-0 top-0 h-screen w-72 lg:shrink-0 bg-white/90 lg:bg-white/80 backdrop-blur-2xl border-r border-white/40 z-50 overflow-hidden`} style={{ boxShadow: "0 24px 60px rgba(112,70,183,0.08)" }}>
         <div className="w-72 h-full flex flex-col p-6 gap-6">
@@ -960,7 +1027,7 @@ export default function AromatiqueApp() {
             <RecsScreen
               recs={recs} showSatisfied={showSatisfied} setShowSatisfied={setShowSatisfied}
               onBack={() => setView("chat")} onContinue={() => setView("chat")}
-              onNew={beginConversation} onFeedback={() => setView("feedback")}
+              onNew={beginConversation} onFeedback={() => setShowSmelledPrompt(true)}
             />
           </Suspense>
         )}
@@ -971,6 +1038,9 @@ export default function AromatiqueApp() {
         {view === "thanks" && <ThanksScreen onNew={beginConversation} />}
       </main>
 
+      {showSmelledPrompt && (
+        <SmelledPromptModal onAnswer={answerSmelledPrompt} />
+      )}
       {showConsent && <ConsentModal onAccept={beginConversation} onClose={() => setShowConsent(false)} loading={startingConversation} />}
       {showHint && (
         <div className="fixed inset-0 z-50 bg-black/40 backdrop-blur-sm flex items-center justify-center p-6" onClick={() => setShowHint(false)}>
@@ -1219,16 +1289,18 @@ function ChatScreen(props: {
               ref={taRef} value={input} onChange={onInput}
               onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); onSend(); } }}
               placeholder="Ketik pesan…" rows={1} disabled={loading}
-              className="w-full bg-transparent border-0 outline-none resize-none text-[15px] pt-4 pb-2 px-5 text-[#19191b] placeholder:text-[#5b5553]/50"
+              className="w-full bg-transparent border-0 outline-none resize-none text-[16px] sm:text-[15px] pt-4 pb-2 px-5 text-[#19191b] placeholder:text-[#5b5553]/50"
               style={{ maxHeight: 120 }}
             />
             <div className="flex items-center justify-between px-3 pb-3 pt-1">
               <button
                 type="button"
                 onClick={onShowRecs}
-                disabled={loading}
-                className="inline-flex items-center gap-1.5 text-[13px] font-semibold py-2 px-3 rounded-full border transition-all hover:-translate-y-0.5 disabled:opacity-50 disabled:hover:translate-y-0"
-                style={{ borderColor: "#ac82f7", color: "#7046b7", background: "rgba(172,130,247,0.08)" }}
+                disabled={!recBtnActive}
+                className="inline-flex items-center gap-1.5 text-[13px] font-semibold py-2 px-3 rounded-full border transition-all enabled:hover:-translate-y-0.5 disabled:cursor-not-allowed"
+                style={recBtnActive
+                  ? { borderColor: "#ac82f7", color: "#7046b7", background: "rgba(172,130,247,0.08)" }
+                  : { borderColor: "#d9d4dc", color: "#a39ca8", background: "#f2f0f3" }}
               >
                 <Sparkles size={16} fill="currentColor" /> Tampilkan Rekomendasi
               </button>
@@ -1250,12 +1322,11 @@ function ChatScreen(props: {
 function FeedbackScreen({ feedback, onAnswer, onSubmit, fbAnswered, fbReady, totalFb, submitting }: {
   feedback: Record<string, number>;
   onAnswer: (code: string, value: number) => void;
-  onSubmit: (smelledFragrance: boolean) => void;
+  onSubmit: () => void;
   fbAnswered: number; fbReady: boolean; totalFb: number; submitting: boolean;
 }) {
-  const [showConfirm, setShowConfirm] = useState(false);
   return (
-    <div className="flex-1 w-full max-w-5xl mx-auto px-6 py-12 lg:px-16 lg:py-14">
+    <div className="flex-1 w-full max-w-5xl mx-auto px-4 py-12 sm:px-6 lg:px-16 lg:py-14">
       <header className="mb-12 max-w-3xl">
         <div className="flex items-center gap-2 text-[#7046b7] text-[12px] font-semibold uppercase tracking-[0.15em] mb-4">
           <MI name="biotech" size={18} /> <span>Form Evaluasi</span>
@@ -1266,7 +1337,7 @@ function FeedbackScreen({ feedback, onAnswer, onSubmit, fbAnswered, fbReady, tot
       </header>
 
       <section className="pb-32">
-        <div className="glass-panel p-6 lg:p-10 rounded-3xl shadow-sm divide-y divide-[#ccc3d4]/30">
+        <div className="glass-panel p-4 sm:p-6 lg:p-10 rounded-3xl shadow-sm divide-y divide-[#ccc3d4]/30">
           {FEEDBACK_GROUPS.flatMap(g => g.items).map((q, idx) => {
             const v = feedback[q.code];
             return (
@@ -1275,17 +1346,21 @@ function FeedbackScreen({ feedback, onAnswer, onSubmit, fbAnswered, fbReady, tot
                   <span className="text-[11px] font-bold text-[#7046b7] px-2 py-1 rounded-md bg-[#eaddff] flex-shrink-0">{idx + 1}</span>
                   <label className="block text-[15px] font-semibold text-[#19191b] leading-snug">{q.text}</label>
                 </div>
-                <div className="flex justify-between items-start gap-2 max-w-xl mx-auto">
+                {/* Tujuh kolom selebar layar HP; seluruh kolom (wajah dan label) bisa diketuk. */}
+                <div role="radiogroup" aria-label={q.text} className="grid grid-cols-7 gap-1 sm:gap-2 max-w-2xl mx-auto">
                   {SCALE.map(s => {
                     const sel = v === s.v;
                     return (
-                      <button key={s.v} type="button" onClick={() => onAnswer(q.code, s.v)}
-                        className="group flex flex-col items-center gap-2 flex-1">
-                        <div className={`w-12 h-12 rounded-full flex items-center justify-center transition-all duration-300 ${sel ? "bg-[#ac82f7] text-white shadow-lg" : "bg-[#f5f3f6] text-[#5b5553] group-hover:bg-[#eaddff] group-hover:text-[#7046b7]"}`}
-                          style={sel ? { boxShadow: "0 8px 20px rgba(172,130,247,0.35)" } : {}}>
-                          <MI name={s.icon} filled={sel} size={26} />
+                      <button key={s.v} type="button" role="radio" aria-checked={sel} aria-label={`${s.v}, ${s.label}`}
+                        onClick={() => onAnswer(q.code, s.v)}
+                        className="group flex flex-col items-center gap-1.5 min-w-0 py-1 rounded-xl focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#7046b7]">
+                        <div className={`w-9 h-9 sm:w-11 sm:h-11 rounded-full flex items-center justify-center transition-colors duration-200 ${sel ? "" : "group-hover:ring-2 group-hover:ring-[#ac82f7]/50"}`}
+                          style={sel
+                            ? { background: "#ac82f7", color: "#ffffff", boxShadow: "0 8px 20px rgba(172,130,247,0.35)" }
+                            : { background: s.bg, color: s.fg }}>
+                          <ScaleFace point={s} className="w-6 h-6 sm:w-7 sm:h-7" />
                         </div>
-                        <span className={`text-[10px] font-bold text-center leading-tight ${sel ? "text-[#7046b7]" : "text-[#5b5553]/70"}`}>{s.label}</span>
+                        <span className={`text-[10px] sm:text-[11px] font-semibold text-center leading-tight break-words hyphens-auto ${sel ? "text-[#7046b7]" : "text-[#5b5553]/80"}`}>{s.label}</span>
                       </button>
                     );
                   })}
@@ -1305,7 +1380,7 @@ function FeedbackScreen({ feedback, onAnswer, onSubmit, fbAnswered, fbReady, tot
               <div className="h-full transition-all duration-500" style={{ width: `${(fbAnswered / totalFb) * 100}%`, background: "linear-gradient(90deg, #ac82f7, #7046b7)" }} />
             </div>
           </div>
-          <button onClick={() => setShowConfirm(true)} disabled={!fbReady || submitting}
+          <button onClick={onSubmit} disabled={!fbReady || submitting}
             className="px-6 py-3 lg:px-8 lg:py-4 rounded-full font-bold text-[13px] lg:text-[14px] uppercase tracking-[0.1em] transition-all disabled:opacity-50 flex-shrink-0"
             style={{ background: fbReady ? "#ac82f7" : "#ccc3d4", color: "#fff", boxShadow: fbReady ? "0 8px 20px rgba(172,130,247,0.35)" : "none" }}>
             {submitting ? "Menyimpan…" : "Kirim"}
@@ -1313,34 +1388,39 @@ function FeedbackScreen({ feedback, onAnswer, onSubmit, fbAnswered, fbReady, tot
         </div>
       </div>
 
-      {/* Confirmation modal */}
-      {showConfirm && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-6 bg-black/50" onClick={() => setShowConfirm(false)}>
-          <div onClick={(e) => e.stopPropagation()} className="w-full max-w-md bg-white rounded-3xl p-8 shadow-2xl">
-            <div className="text-center mb-6">
-              <div className="text-[48px] mb-3">🌸</div>
-              <h3 className="text-[20px] font-bold text-[#19191b] leading-snug">
-                Apakah kamu sudah mencium aroma parfum rekomendasi kami?
-              </h3>
-            </div>
-            <div className="grid grid-cols-2 gap-3">
-              <button
-                onClick={() => { setShowConfirm(false); onSubmit(false); }}
-                className="py-3 rounded-full bg-[#f3f1f4] border border-[#ccc3d4]/60 text-[#19191b] font-bold text-[14px] active:scale-[0.98] transition-transform"
-              >
-                Tidak
-              </button>
-              <button
-                onClick={() => { setShowConfirm(false); onSubmit(true); }}
-                className="py-3 rounded-full text-white font-bold text-[14px] active:scale-[0.98] transition-transform"
-                style={{ background: "linear-gradient(135deg, #ac82f7, #7046b7)", boxShadow: "0 8px 20px rgba(172,130,247,0.35)" }}
-              >
-                Ya, Sudah
-              </button>
-            </div>
-          </div>
+    </div>
+  );
+}
+
+/* ========== POP-UP SEBELUM KUESIONER ========== */
+// Sengaja tidak bisa ditutup lewat area gelap atau Escape: partisipan harus
+// memilih Ya atau Tidak sebelum kuesioner dibuka.
+function SmelledPromptModal({ onAnswer }: { onAnswer: (smelled: boolean) => void }) {
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-6 bg-black/50">
+      <div role="alertdialog" aria-modal="true" aria-labelledby="smelled-prompt-title" className="w-full max-w-md bg-white rounded-3xl p-8 shadow-2xl">
+        <div className="text-center mb-6">
+          <div className="text-[48px] mb-3">🌸</div>
+          <h3 id="smelled-prompt-title" className="text-[20px] font-bold text-[#19191b] leading-snug">
+            Sebelum mengisi kuesioner ini, apakah kamu sudah mencium aroma parfum yang direkomendasikan?
+          </h3>
         </div>
-      )}
+        <div className="grid grid-cols-2 gap-3">
+          <button
+            onClick={() => onAnswer(false)}
+            className="py-3 rounded-full bg-[#f3f1f4] border border-[#ccc3d4]/60 text-[#19191b] font-bold text-[14px] active:scale-[0.98] transition-transform"
+          >
+            Tidak
+          </button>
+          <button
+            onClick={() => onAnswer(true)}
+            className="py-3 rounded-full text-white font-bold text-[14px] active:scale-[0.98] transition-transform"
+            style={{ background: "linear-gradient(135deg, #ac82f7, #7046b7)", boxShadow: "0 8px 20px rgba(172,130,247,0.35)" }}
+          >
+            Ya
+          </button>
+        </div>
+      </div>
     </div>
   );
 }

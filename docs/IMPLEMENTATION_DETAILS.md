@@ -258,7 +258,16 @@ Isi feedback:
 - `explanation_type`
 - `model_version`
 
-Kelompok pertanyaan feedback:
+Kelompok pertanyaan feedback, versi 2 (sejak 27 Desember 2026, skala 7 poin):
+
+| Group | Kode |
+| --- | --- |
+| Kepercayaan terhadap AI | TR1, TR2, TR3, TR4 |
+| Niat Pembelian | PIN1, PIN2, PIN3, PIN4 |
+
+Skala: 1 Sangat tidak setuju, 2 Tidak setuju, 3 Cukup tidak setuju, 4 Netral, 5 Cukup setuju, 6 Setuju, 7 Sangat setuju. Jawaban versi 2 menyimpan `questionnaire_version: 2` dan `scale_points: 7` di dalam `answers`.
+
+Versi 1 (skala 5 poin) memakai kode berbeda, jadi jawabannya tidak pernah tercampur dengan versi 2. Sesi yang tidak punya `questionnaire_version` adalah versi 1:
 
 | Group | Kode |
 | --- | --- |
