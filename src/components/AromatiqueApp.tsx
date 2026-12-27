@@ -137,9 +137,57 @@ function removeBrowserStorageItem(key: string) {
 // kembali ke pop-up "sudah mencium aroma" (atau ke kuesioner beserta jawaban
 // pop-up itu), bukan ke halaman awal atau ke kuesioner tanpa jawaban pop-up.
 const FEEDBACK_FLOW_KEY = "aromatique_feedback_flow_v1";
+// Jam kuesioner ikut disimpan supaya muat ulang tidak memulai hitungan dari
+// nol. Waktu antara saved_at dan saat halaman pulih dicatat sebagai reload_ms
+// dan tidak dihitung sebagai waktu aktif.
+type FeedbackFlowTiming = {
+  opened_at: number;
+  events: FeedbackEvent[];
+  paused_ms: number;
+  hidden_ms: number;
+  away_ms: number;
+  reload_ms: number;
+  reloads: number;
+  saved_at: number;
+};
 type FeedbackFlow =
   | { conversation_id: string; step: "smelled_prompt" }
-  | { conversation_id: string; step: "questionnaire"; smelled_fragrance: boolean };
+  | {
+    conversation_id: string;
+    step: "questionnaire";
+    smelled_fragrance: boolean;
+    answers?: Record<string, number>;
+    timing?: FeedbackFlowTiming;
+  };
+
+const isCount = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0;
+
+function parseFlowAnswers(raw: unknown): Record<string, number> | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const codes = new Set(FEEDBACK_GROUPS.flatMap(g => g.items.map(item => item.code)));
+  const answers: Record<string, number> = {};
+  for (const [code, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (!codes.has(code) || !Number.isInteger(value) || (value as number) < 1 || (value as number) > SCALE.length) return null;
+    answers[code] = value as number;
+  }
+  return answers;
+}
+
+function parseFlowTiming(raw: unknown): FeedbackFlowTiming | null {
+  if (!raw || typeof raw !== "object") return null;
+  const t = raw as Record<string, unknown>;
+  if (![t.opened_at, t.paused_ms, t.hidden_ms, t.away_ms, t.reload_ms, t.reloads, t.saved_at].every(isCount)) return null;
+  if (!Array.isArray(t.events)) return null;
+  const eventsOk = t.events.every(e => {
+    if (!e || typeof e !== "object") return false;
+    const ev = e as Record<string, unknown>;
+    return typeof ev.code === "string" && Number.isInteger(ev.value) && isCount(ev.order)
+      && isCount(ev.at_ms) && isCount(ev.active_ms) && (ev.since_prev_ms === null || isCount(ev.since_prev_ms))
+      && typeof ev.is_change === "boolean";
+  });
+  if (!eventsOk) return null;
+  return t as unknown as FeedbackFlowTiming;
+}
 
 function readFeedbackFlow(): FeedbackFlow | null {
   if (typeof window === "undefined") return null;
@@ -150,7 +198,12 @@ function readFeedbackFlow(): FeedbackFlow | null {
     if (typeof flow.conversation_id !== "string" || !flow.conversation_id) return null;
     if (flow.step === "smelled_prompt") return { conversation_id: flow.conversation_id, step: "smelled_prompt" };
     if (flow.step === "questionnaire" && typeof flow.smelled_fragrance === "boolean") {
-      return { conversation_id: flow.conversation_id, step: "questionnaire", smelled_fragrance: flow.smelled_fragrance };
+      const base = { conversation_id: flow.conversation_id, step: "questionnaire" as const, smelled_fragrance: flow.smelled_fragrance };
+      // Jawaban dan jam hanya dipulihkan berpasangan: jawaban tanpa jejak
+      // waktunya akan membuat response_times tidak cocok dengan answers.
+      const answers = parseFlowAnswers((flow as { answers?: unknown }).answers);
+      const timing = parseFlowTiming((flow as { timing?: unknown }).timing);
+      return answers && timing ? { ...base, answers, timing } : base;
     }
     return null;
   } catch {
@@ -438,6 +491,9 @@ export default function AromatiqueApp() {
   const fbPauseReasonRef = useRef<"hidden" | "away" | null>(null);
   const fbHiddenMsRef = useRef(0);
   const fbAwayMsRef = useRef(0);
+  const fbReloadMsRef = useRef(0);
+  const fbReloadsRef = useRef(0);
+  const feedbackRef = useRef<Record<string, number>>({});
 
   function fbResetTiming() {
     fbOpenedAtRef.current = null;
@@ -447,6 +503,9 @@ export default function AromatiqueApp() {
     fbPauseReasonRef.current = null;
     fbHiddenMsRef.current = 0;
     fbAwayMsRef.current = 0;
+    fbReloadMsRef.current = 0;
+    fbReloadsRef.current = 0;
+    feedbackRef.current = {};
   }
 
   // Jeda dimulai saat partisipan tidak sedang menatap kuesioner: tab
@@ -467,6 +526,31 @@ export default function AromatiqueApp() {
     fbPausedSinceRef.current = null;
     fbPauseReasonRef.current = null;
   }
+  // Menyimpan jawaban dan jam kuesioner ke penyimpanan browser, untuk
+  // dipulihkan kalau halaman dimuat ulang sebelum jawaban dikirim.
+  function fbSaveSnapshot() {
+    const flow = readFeedbackFlow();
+    if (!flow || flow.step !== "questionnaire" || fbOpenedAtRef.current === null) return;
+    const now = Date.now();
+    const ongoing = fbPausedSinceRef.current !== null ? now - fbPausedSinceRef.current : 0;
+    writeFeedbackFlow({
+      conversation_id: flow.conversation_id,
+      step: "questionnaire",
+      smelled_fragrance: flow.smelled_fragrance,
+      answers: feedbackRef.current,
+      timing: {
+        opened_at: fbOpenedAtRef.current,
+        events: fbEventsRef.current,
+        paused_ms: fbPausedMsRef.current + ongoing,
+        hidden_ms: fbHiddenMsRef.current + (fbPauseReasonRef.current === "hidden" ? ongoing : 0),
+        away_ms: fbAwayMsRef.current + (fbPauseReasonRef.current === "away" ? ongoing : 0),
+        reload_ms: fbReloadMsRef.current,
+        reloads: fbReloadsRef.current,
+        saved_at: now,
+      },
+    });
+  }
+
 
   useEffect(() => {
     const s = getSessionId();
@@ -512,14 +596,22 @@ export default function AromatiqueApp() {
     }
     if (fbOpenedAtRef.current === null) fbOpenedAtRef.current = Date.now();
     else fbPauseEnd();
+    fbSaveSnapshot();
 
     if (typeof document === "undefined") return;
     const onVisibility = () => {
-      if (document.hidden) fbPauseStart("hidden");
+      if (document.hidden) { fbPauseStart("hidden"); fbSaveSnapshot(); }
       else fbPauseEnd();
     };
+    // pagehide juga terpicu saat halaman dimuat ulang; saved_at yang segar
+    // membuat jeda muat ulang terukur tepat.
+    const onPageHide = () => fbSaveSnapshot();
     document.addEventListener("visibilitychange", onVisibility);
-    return () => document.removeEventListener("visibilitychange", onVisibility);
+    window.addEventListener("pagehide", onPageHide);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("pagehide", onPageHide);
+    };
   }, [view]);
 
   async function loadHistory(s: string) {
@@ -655,6 +747,21 @@ export default function AromatiqueApp() {
         setShowSmelledPrompt(true);
       } else {
         setSmelledFragrance(flow.smelled_fragrance);
+        if (flow.answers && flow.timing) {
+          const t = flow.timing;
+          const gap = Math.max(0, Date.now() - t.saved_at);
+          feedbackRef.current = flow.answers;
+          setFeedback(flow.answers);
+          fbOpenedAtRef.current = t.opened_at;
+          fbEventsRef.current = t.events;
+          fbPausedMsRef.current = t.paused_ms + gap;
+          fbPausedSinceRef.current = null;
+          fbPauseReasonRef.current = null;
+          fbHiddenMsRef.current = t.hidden_ms;
+          fbAwayMsRef.current = t.away_ms;
+          fbReloadMsRef.current = t.reload_ms + gap;
+          fbReloadsRef.current = t.reloads + 1;
+        }
         setView("feedback");
       }
     } catch (error) {
@@ -909,7 +1016,9 @@ export default function AromatiqueApp() {
       is_change: lastValue !== undefined && lastValue !== value,
     });
 
-    setFeedback(f => ({ ...f, [code]: value }));
+    feedbackRef.current = { ...feedbackRef.current, [code]: value };
+    setFeedback(feedbackRef.current);
+    fbSaveSnapshot();
   }
 
   function fbBuildResponseTimes() {
@@ -946,6 +1055,8 @@ export default function AromatiqueApp() {
       total_ms: submittedAt - openedAt,
       hidden_ms: fbHiddenMsRef.current,
       away_ms: fbAwayMsRef.current,
+      reload_ms: fbReloadMsRef.current,
+      reloads: fbReloadsRef.current,
       onset_ms: events.length > 0 ? events[0].active_ms : null,
       events,
       per_question: perQuestion,
