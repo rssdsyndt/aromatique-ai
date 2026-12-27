@@ -64,10 +64,12 @@ body {
 .chat-viewport-shell {
   height: 100vh;
   height: 100dvh;
+  height: var(--vvh, 100dvh);
 }
 .chat-screen-height {
   height: calc(100vh - 72px);
   height: calc(100dvh - 72px);
+  height: calc(var(--vvh, 100dvh) - 72px);
 }
 .ambient-shadow { box-shadow: 0 20px 40px -10px rgba(112,70,183,0.08); }
 .no-scrollbar::-webkit-scrollbar { display: none; }

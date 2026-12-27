@@ -88,6 +88,9 @@ type FeedbackEvent = {
 const SESSION_KEY = "aromatique_session_id";
 const CONSENT_KEY = "aromatique_consent_v1";
 const MODEL_VERSION = "kgat_baseline_epoch69_v1";
+// Pesan partisipan yang dibutuhkan sebelum rekomendasi boleh dibuat.
+// Jawaban tombol Pemula/Penggemar/Kolektor tidak dihitung.
+const MIN_USER_MESSAGES = 7;
 const RECOMMENDATION_ENGINE = "kgat_baseline";
 const FAMILIARITY_QUESTION = "Sebelum kita mulai, boleh aku tahu dulu — seberapa familiar\nkamu dengan dunia parfum?";
 const DEFAULT_GREETINGS: Record<Condition, string> = {
@@ -373,6 +376,10 @@ export default function AromatiqueApp() {
   const [recsUserMsgCount, setRecsUserMsgCount] = useState<number | null>(null);
   const [history, setHistory] = useState<{ id: string; title: string; created_at: string }[]>([]);
   const [feedback, setFeedback] = useState<Record<string, number>>({});
+  // Ditanyakan lewat pop-up sebelum layar kuesioner dibuka (kuesioner v2),
+  // bukan lagi setelah kedelapan item dijawab.
+  const [smelledFragrance, setSmelledFragrance] = useState<boolean | null>(null);
+  const [showSmelledPrompt, setShowSmelledPrompt] = useState(false);
   const [submittingFeedback, setSubmittingFeedback] = useState(false);
   const chatEndRef = useRef<HTMLDivElement>(null);
   const taRef = useRef<HTMLTextAreaElement>(null);
@@ -426,6 +433,30 @@ export default function AromatiqueApp() {
   }, []);
   useEffect(() => { chatEndRef.current?.scrollIntoView({ behavior: "smooth" }); }, [messages]);
   useEffect(() => { if (typeof window !== "undefined") window.scrollTo({ top: 0, behavior: "auto" }); }, [view]);
+
+  // Di HP, keyboard yang muncul mengecilkan area tampilan tanpa mengecilkan
+  // halaman, lalu browser menggeser halaman ke atas sehingga header ikut
+  // terdorong keluar layar. Layar chat mengikuti visualViewport supaya header
+  // tetap di atas dan kotak ketik tepat di atas keyboard.
+  useEffect(() => {
+    if (view !== "chat" || typeof window === "undefined" || !window.visualViewport) return;
+    const vv = window.visualViewport;
+    const root = document.documentElement;
+    const sync = () => {
+      root.style.setProperty("--vvh", `${vv.height}px`);
+      root.style.setProperty("--vv-top", `${vv.offsetTop}px`);
+      if (window.scrollY !== 0) window.scrollTo(0, 0);
+    };
+    sync();
+    vv.addEventListener("resize", sync);
+    vv.addEventListener("scroll", sync);
+    return () => {
+      vv.removeEventListener("resize", sync);
+      vv.removeEventListener("scroll", sync);
+      root.style.removeProperty("--vvh");
+      root.style.removeProperty("--vv-top");
+    };
+  }, [view]);
 
   // Jam kuesioner: dimulai sekali saat layar feedback pertama dibuka, lalu
   // dijeda tiap partisipan meninggalkannya dan dilanjutkan saat kembali.
@@ -497,6 +528,8 @@ export default function AromatiqueApp() {
     // mewarisi kedelapan jawaban lama dalam keadaan sudah lengkap, sehingga
     // partisipan bisa mengirim ulang jawaban basi untuk percakapan yang berbeda.
     setFeedback({});
+    setSmelledFragrance(null);
+    setShowSmelledPrompt(false);
     setSubmittingFeedback(false);
     fbResetTiming();
     setView("chat");
@@ -708,7 +741,7 @@ export default function AromatiqueApp() {
   async function showRecommendations() {
     if (!convId) return;
     const userMsgs = messages.filter(m => m.role === "user" && !isFamiliarityOnlyMessage(m.content));
-    if (userMsgs.length === 0) {
+    if (userMsgs.length < MIN_USER_MESSAGES && recs.length === 0) {
       setShowHint(true);
       toast("Yuk lakukan percakapan terlebih dahulu agar kami bisa merekomendasikan parfum yang paling cocok untukmu ✨");
       return;
@@ -845,8 +878,15 @@ export default function AromatiqueApp() {
     };
   }
 
-  async function submitFeedback(smelledFragrance: boolean) {
+  function answerSmelledPrompt(smelled: boolean) {
+    setSmelledFragrance(smelled);
+    setShowSmelledPrompt(false);
+    setView("feedback");
+  }
+
+  async function submitFeedback() {
     if (Object.keys(feedback).length < totalFb) { toast.error("Mohon jawab semua pertanyaan"); return; }
+    if (smelledFragrance === null) { setShowSmelledPrompt(true); return; }
     if (!convId) return;
     if (submittingFeedback) return;
     setSubmittingFeedback(true);
@@ -854,7 +894,7 @@ export default function AromatiqueApp() {
     const { error } = await supabase.from("feedback").insert({
       conversation_id: convId,
       session_id: sessionId,
-      // Jawaban dialog konfirmasi ikut dititipkan ke `answers` supaya tabel
+      // Jawaban pop-up "sudah mencium aroma" ikut dititipkan ke `answers` supaya tabel
       // feedback tidak perlu kolom tambahan. Sengaja tidak disimpan di state
       // `feedback`: pengecekan kelengkapan menghitung jumlah key di sana dan
       // mengharapkan tepat delapan item Likert.
@@ -878,7 +918,9 @@ export default function AromatiqueApp() {
 
   const userMsgCount = messages.filter(m => m.role === "user" && !isFamiliarityOnlyMessage(m.content)).length;
   const isBusy = loading || startingConversation;
-  const recBtnActive = userMsgCount > 0 && !isBusy;
+  // Rekomendasi yang sudah ada tetap bisa dibuka lagi, misalnya pada
+  // percakapan lama yang dimuat ulang dari riwayat.
+  const recBtnActive = (userMsgCount >= MIN_USER_MESSAGES || recs.length > 0) && !isBusy;
   const sendActive = input.trim().length > 0 && !isBusy;
   const fbAnswered = Object.keys(feedback).length;
   const fbReady = fbAnswered === totalFb;
@@ -900,7 +942,10 @@ export default function AromatiqueApp() {
   }
 
   return (
-    <div className={`ambient-bg w-full flex relative ${view === "chat" ? "chat-viewport-shell overflow-hidden" : "min-h-screen"}`}>
+    <div
+      className={`ambient-bg w-full flex relative ${view === "chat" ? "chat-viewport-shell overflow-hidden" : "min-h-screen"}`}
+      style={view === "chat" ? { position: "fixed", top: 0, left: 0, right: 0, transform: "translateY(var(--vv-top, 0px))" } : undefined}
+    >
       {/* Sidebar */}
       <aside className={`${sidebarOpen ? "translate-x-0 lg:w-72" : "-translate-x-full lg:w-0"} transition-[transform,width] duration-300 flex flex-col fixed lg:sticky left-0 top-0 h-screen w-72 lg:shrink-0 bg-white/90 lg:bg-white/80 backdrop-blur-2xl border-r border-white/40 z-50 overflow-hidden`} style={{ boxShadow: "0 24px 60px rgba(112,70,183,0.08)" }}>
         <div className="w-72 h-full flex flex-col p-6 gap-6">
@@ -982,7 +1027,7 @@ export default function AromatiqueApp() {
             <RecsScreen
               recs={recs} showSatisfied={showSatisfied} setShowSatisfied={setShowSatisfied}
               onBack={() => setView("chat")} onContinue={() => setView("chat")}
-              onNew={beginConversation} onFeedback={() => setView("feedback")}
+              onNew={beginConversation} onFeedback={() => setShowSmelledPrompt(true)}
             />
           </Suspense>
         )}
@@ -993,6 +1038,9 @@ export default function AromatiqueApp() {
         {view === "thanks" && <ThanksScreen onNew={beginConversation} />}
       </main>
 
+      {showSmelledPrompt && (
+        <SmelledPromptModal onAnswer={answerSmelledPrompt} />
+      )}
       {showConsent && <ConsentModal onAccept={beginConversation} onClose={() => setShowConsent(false)} loading={startingConversation} />}
       {showHint && (
         <div className="fixed inset-0 z-50 bg-black/40 backdrop-blur-sm flex items-center justify-center p-6" onClick={() => setShowHint(false)}>
@@ -1241,16 +1289,18 @@ function ChatScreen(props: {
               ref={taRef} value={input} onChange={onInput}
               onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); onSend(); } }}
               placeholder="Ketik pesan…" rows={1} disabled={loading}
-              className="w-full bg-transparent border-0 outline-none resize-none text-[15px] pt-4 pb-2 px-5 text-[#19191b] placeholder:text-[#5b5553]/50"
+              className="w-full bg-transparent border-0 outline-none resize-none text-[16px] sm:text-[15px] pt-4 pb-2 px-5 text-[#19191b] placeholder:text-[#5b5553]/50"
               style={{ maxHeight: 120 }}
             />
             <div className="flex items-center justify-between px-3 pb-3 pt-1">
               <button
                 type="button"
                 onClick={onShowRecs}
-                disabled={loading}
-                className="inline-flex items-center gap-1.5 text-[13px] font-semibold py-2 px-3 rounded-full border transition-all hover:-translate-y-0.5 disabled:opacity-50 disabled:hover:translate-y-0"
-                style={{ borderColor: "#ac82f7", color: "#7046b7", background: "rgba(172,130,247,0.08)" }}
+                disabled={!recBtnActive}
+                className="inline-flex items-center gap-1.5 text-[13px] font-semibold py-2 px-3 rounded-full border transition-all enabled:hover:-translate-y-0.5 disabled:cursor-not-allowed"
+                style={recBtnActive
+                  ? { borderColor: "#ac82f7", color: "#7046b7", background: "rgba(172,130,247,0.08)" }
+                  : { borderColor: "#d9d4dc", color: "#a39ca8", background: "#f2f0f3" }}
               >
                 <Sparkles size={16} fill="currentColor" /> Tampilkan Rekomendasi
               </button>
@@ -1272,10 +1322,9 @@ function ChatScreen(props: {
 function FeedbackScreen({ feedback, onAnswer, onSubmit, fbAnswered, fbReady, totalFb, submitting }: {
   feedback: Record<string, number>;
   onAnswer: (code: string, value: number) => void;
-  onSubmit: (smelledFragrance: boolean) => void;
+  onSubmit: () => void;
   fbAnswered: number; fbReady: boolean; totalFb: number; submitting: boolean;
 }) {
-  const [showConfirm, setShowConfirm] = useState(false);
   return (
     <div className="flex-1 w-full max-w-5xl mx-auto px-4 py-12 sm:px-6 lg:px-16 lg:py-14">
       <header className="mb-12 max-w-3xl">
@@ -1331,7 +1380,7 @@ function FeedbackScreen({ feedback, onAnswer, onSubmit, fbAnswered, fbReady, tot
               <div className="h-full transition-all duration-500" style={{ width: `${(fbAnswered / totalFb) * 100}%`, background: "linear-gradient(90deg, #ac82f7, #7046b7)" }} />
             </div>
           </div>
-          <button onClick={() => setShowConfirm(true)} disabled={!fbReady || submitting}
+          <button onClick={onSubmit} disabled={!fbReady || submitting}
             className="px-6 py-3 lg:px-8 lg:py-4 rounded-full font-bold text-[13px] lg:text-[14px] uppercase tracking-[0.1em] transition-all disabled:opacity-50 flex-shrink-0"
             style={{ background: fbReady ? "#ac82f7" : "#ccc3d4", color: "#fff", boxShadow: fbReady ? "0 8px 20px rgba(172,130,247,0.35)" : "none" }}>
             {submitting ? "Menyimpan…" : "Kirim"}
@@ -1339,34 +1388,39 @@ function FeedbackScreen({ feedback, onAnswer, onSubmit, fbAnswered, fbReady, tot
         </div>
       </div>
 
-      {/* Confirmation modal */}
-      {showConfirm && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-6 bg-black/50" onClick={() => setShowConfirm(false)}>
-          <div onClick={(e) => e.stopPropagation()} className="w-full max-w-md bg-white rounded-3xl p-8 shadow-2xl">
-            <div className="text-center mb-6">
-              <div className="text-[48px] mb-3">🌸</div>
-              <h3 className="text-[20px] font-bold text-[#19191b] leading-snug">
-                Apakah kamu sudah mencium aroma parfum rekomendasi kami?
-              </h3>
-            </div>
-            <div className="grid grid-cols-2 gap-3">
-              <button
-                onClick={() => { setShowConfirm(false); onSubmit(false); }}
-                className="py-3 rounded-full bg-[#f3f1f4] border border-[#ccc3d4]/60 text-[#19191b] font-bold text-[14px] active:scale-[0.98] transition-transform"
-              >
-                Tidak
-              </button>
-              <button
-                onClick={() => { setShowConfirm(false); onSubmit(true); }}
-                className="py-3 rounded-full text-white font-bold text-[14px] active:scale-[0.98] transition-transform"
-                style={{ background: "linear-gradient(135deg, #ac82f7, #7046b7)", boxShadow: "0 8px 20px rgba(172,130,247,0.35)" }}
-              >
-                Ya, Sudah
-              </button>
-            </div>
-          </div>
+    </div>
+  );
+}
+
+/* ========== POP-UP SEBELUM KUESIONER ========== */
+// Sengaja tidak bisa ditutup lewat area gelap atau Escape: partisipan harus
+// memilih Ya atau Tidak sebelum kuesioner dibuka.
+function SmelledPromptModal({ onAnswer }: { onAnswer: (smelled: boolean) => void }) {
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-6 bg-black/50">
+      <div role="alertdialog" aria-modal="true" aria-labelledby="smelled-prompt-title" className="w-full max-w-md bg-white rounded-3xl p-8 shadow-2xl">
+        <div className="text-center mb-6">
+          <div className="text-[48px] mb-3">🌸</div>
+          <h3 id="smelled-prompt-title" className="text-[20px] font-bold text-[#19191b] leading-snug">
+            Sebelum mengisi kuesioner ini, apakah Anda sudah mencium aroma parfum yang direkomendasikan?
+          </h3>
         </div>
-      )}
+        <div className="grid grid-cols-2 gap-3">
+          <button
+            onClick={() => onAnswer(false)}
+            className="py-3 rounded-full bg-[#f3f1f4] border border-[#ccc3d4]/60 text-[#19191b] font-bold text-[14px] active:scale-[0.98] transition-transform"
+          >
+            Tidak
+          </button>
+          <button
+            onClick={() => onAnswer(true)}
+            className="py-3 rounded-full text-white font-bold text-[14px] active:scale-[0.98] transition-transform"
+            style={{ background: "linear-gradient(135deg, #ac82f7, #7046b7)", boxShadow: "0 8px 20px rgba(172,130,247,0.35)" }}
+          >
+            Ya
+          </button>
+        </div>
+      </div>
     </div>
   );
 }
