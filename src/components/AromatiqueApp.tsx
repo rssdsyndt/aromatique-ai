@@ -225,6 +225,26 @@ function clearFeedbackFlow() {
   removeBrowserStorageItem(FEEDBACK_FLOW_KEY);
 }
 
+// Jawaban pop-up "sudah mencium aroma" per percakapan. Pertanyaan itu hanya
+// diajukan sekali per percakapan, juga kalau partisipan sempat membuka
+// percakapan lain lalu kembali.
+const SMELLED_ANSWERS_KEY = "aromatique_smelled_answers_v1";
+
+function readSmelledAnswers(): Record<string, boolean> {
+  if (typeof window === "undefined") return {};
+  try {
+    const parsed = JSON.parse(getBrowserStorageItem(SMELLED_ANSWERS_KEY) || "{}") as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    return Object.fromEntries(Object.entries(parsed as Record<string, unknown>).filter(([, v]) => typeof v === "boolean")) as Record<string, boolean>;
+  } catch {
+    return {};
+  }
+}
+
+function rememberSmelledAnswer(conversationId: string, smelled: boolean) {
+  setBrowserStorageItem(SMELLED_ANSWERS_KEY, JSON.stringify({ ...readSmelledAnswers(), [conversationId]: smelled }));
+}
+
 function createSessionId() {
   const webCrypto = globalThis.crypto;
   if (typeof webCrypto?.randomUUID === "function") return webCrypto.randomUUID();
@@ -732,6 +752,14 @@ export default function AromatiqueApp() {
 
   async function loadConversation(id: string) {
     if (readFeedbackFlow()?.conversation_id !== id) clearFeedbackFlow();
+    // Pindah ke percakapan lain: jawaban pop-up dan kuesioner milik
+    // percakapan sebelumnya tidak boleh terbawa.
+    if (id !== convId) {
+      setFeedback({});
+      setSmelledFragrance(readSmelledAnswers()[id] ?? null);
+      setShowSmelledPrompt(false);
+      fbResetTiming();
+    }
     setConvId(id);
     const [{ data: conv }, { data: msgs }, { data: rs }] = await Promise.all([
       supabase.from("conversations").select("condition").eq("id", id).single(),
@@ -1098,12 +1126,22 @@ export default function AromatiqueApp() {
   }
 
   function openSmelledPrompt() {
+    // Pertanyaan ini hanya diajukan sekali per percakapan. Kalau sudah
+    // dijawab, langsung ke kuesioner dan jawaban pertama itulah yang disimpan.
+    if (smelledFragrance !== null) {
+      if (convId) setFlowStep(convId, "questionnaire", { smelled_fragrance: smelledFragrance });
+      setView("feedback");
+      return;
+    }
     if (convId) setFlowStep(convId, "smelled_prompt");
     setShowSmelledPrompt(true);
   }
 
   function answerSmelledPrompt(smelled: boolean) {
-    if (convId) setFlowStep(convId, "questionnaire", { smelled_fragrance: smelled });
+    if (convId) {
+      rememberSmelledAnswer(convId, smelled);
+      setFlowStep(convId, "questionnaire", { smelled_fragrance: smelled });
+    }
     setSmelledFragrance(smelled);
     setShowSmelledPrompt(false);
     setView("feedback");
