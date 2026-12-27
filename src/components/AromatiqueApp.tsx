@@ -1402,7 +1402,7 @@ function SmelledPromptModal({ onAnswer }: { onAnswer: (smelled: boolean) => void
         <div className="text-center mb-6">
           <div className="text-[48px] mb-3">🌸</div>
           <h3 id="smelled-prompt-title" className="text-[20px] font-bold text-[#19191b] leading-snug">
-            Sebelum mengisi kuesioner ini, apakah Anda sudah mencium aroma parfum yang direkomendasikan?
+            Sebelum mengisi kuesioner ini, apakah kamu sudah mencium aroma parfum yang direkomendasikan?
           </h3>
         </div>
         <div className="grid grid-cols-2 gap-3">
