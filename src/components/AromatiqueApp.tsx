@@ -150,15 +150,18 @@ type FeedbackFlowTiming = {
   reloads: number;
   saved_at: number;
 };
-type FeedbackFlow =
-  | { conversation_id: string; step: "smelled_prompt" }
-  | {
-    conversation_id: string;
-    step: "questionnaire";
-    smelled_fragrance: boolean;
-    answers?: Record<string, number>;
-    timing?: FeedbackFlowTiming;
-  };
+// step: halaman yang sedang dibuka partisipan untuk percakapan ini.
+// "chat" hanya dicatat kalau partisipan sudah sampai tahap feedback lalu
+// kembali ke chat, supaya jawabannya tidak hilang. Muat ulang di chat
+// sebelum tahap itu tetap kembali ke halaman awal seperti sebelumnya.
+type FeedbackFlowStep = "chat" | "recs" | "smelled_prompt" | "questionnaire";
+type FeedbackFlow = {
+  conversation_id: string;
+  step: FeedbackFlowStep;
+  smelled_fragrance?: boolean;
+  answers?: Record<string, number>;
+  timing?: FeedbackFlowTiming;
+};
 
 const isCount = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0;
 
@@ -194,18 +197,21 @@ function readFeedbackFlow(): FeedbackFlow | null {
   try {
     const raw = getBrowserStorageItem(FEEDBACK_FLOW_KEY);
     if (!raw) return null;
-    const flow = JSON.parse(raw) as Partial<FeedbackFlow> & { smelled_fragrance?: unknown };
+    const flow = JSON.parse(raw) as Record<string, unknown>;
     if (typeof flow.conversation_id !== "string" || !flow.conversation_id) return null;
-    if (flow.step === "smelled_prompt") return { conversation_id: flow.conversation_id, step: "smelled_prompt" };
-    if (flow.step === "questionnaire" && typeof flow.smelled_fragrance === "boolean") {
-      const base = { conversation_id: flow.conversation_id, step: "questionnaire" as const, smelled_fragrance: flow.smelled_fragrance };
-      // Jawaban dan jam hanya dipulihkan berpasangan: jawaban tanpa jejak
-      // waktunya akan membuat response_times tidak cocok dengan answers.
-      const answers = parseFlowAnswers((flow as { answers?: unknown }).answers);
-      const timing = parseFlowTiming((flow as { timing?: unknown }).timing);
-      return answers && timing ? { ...base, answers, timing } : base;
-    }
-    return null;
+    const step = flow.step;
+    if (step !== "chat" && step !== "recs" && step !== "smelled_prompt" && step !== "questionnaire") return null;
+    const smelled = typeof flow.smelled_fragrance === "boolean" ? flow.smelled_fragrance : undefined;
+    // Kuesioner tidak boleh dibuka tanpa jawaban pop-up.
+    if (step === "questionnaire" && smelled === undefined) return null;
+    const result: FeedbackFlow = { conversation_id: flow.conversation_id, step };
+    if (smelled !== undefined) result.smelled_fragrance = smelled;
+    // Jawaban dan jam hanya dipulihkan berpasangan: jawaban tanpa jejak
+    // waktunya akan membuat response_times tidak cocok dengan answers.
+    const answers = parseFlowAnswers(flow.answers);
+    const timing = parseFlowTiming(flow.timing);
+    if (answers && timing) { result.answers = answers; result.timing = timing; }
+    return result;
   } catch {
     return null;
   }
@@ -530,13 +536,11 @@ export default function AromatiqueApp() {
   // dipulihkan kalau halaman dimuat ulang sebelum jawaban dikirim.
   function fbSaveSnapshot() {
     const flow = readFeedbackFlow();
-    if (!flow || flow.step !== "questionnaire" || fbOpenedAtRef.current === null) return;
+    if (!flow || fbOpenedAtRef.current === null) return;
     const now = Date.now();
     const ongoing = fbPausedSinceRef.current !== null ? now - fbPausedSinceRef.current : 0;
     writeFeedbackFlow({
-      conversation_id: flow.conversation_id,
-      step: "questionnaire",
-      smelled_fragrance: flow.smelled_fragrance,
+      ...flow,
       answers: feedbackRef.current,
       timing: {
         opened_at: fbOpenedAtRef.current,
@@ -550,6 +554,14 @@ export default function AromatiqueApp() {
       },
     });
   }
+  // Mengganti halaman yang tercatat tanpa membuang jawaban pop-up, jawaban
+  // kuesioner, atau jamnya.
+  function setFlowStep(conversationId: string, step: FeedbackFlowStep, extra: Partial<FeedbackFlow> = {}) {
+    const current = readFeedbackFlow();
+    const keep = current?.conversation_id === conversationId ? current : { conversation_id: conversationId };
+    writeFeedbackFlow({ ...keep, ...extra, conversation_id: conversationId, step });
+  }
+
 
 
   useEffect(() => {
@@ -592,6 +604,7 @@ export default function AromatiqueApp() {
   useEffect(() => {
     if (view !== "feedback") {
       fbPauseStart("away");
+      fbSaveSnapshot();
       return;
     }
     if (fbOpenedAtRef.current === null) fbOpenedAtRef.current = Date.now();
@@ -603,16 +616,34 @@ export default function AromatiqueApp() {
       if (document.hidden) { fbPauseStart("hidden"); fbSaveSnapshot(); }
       else fbPauseEnd();
     };
-    // pagehide juga terpicu saat halaman dimuat ulang; saved_at yang segar
-    // membuat jeda muat ulang terukur tepat.
-    const onPageHide = () => fbSaveSnapshot();
     document.addEventListener("visibilitychange", onVisibility);
-    window.addEventListener("pagehide", onPageHide);
-    return () => {
-      document.removeEventListener("visibilitychange", onVisibility);
-      window.removeEventListener("pagehide", onPageHide);
-    };
+    return () => document.removeEventListener("visibilitychange", onVisibility);
   }, [view]);
+
+  // pagehide juga terpicu saat halaman dimuat ulang, di halaman mana pun;
+  // saved_at yang segar membuat jeda muat ulang terukur tepat.
+  useEffect(() => {
+    const onPageHide = () => fbSaveSnapshot();
+    window.addEventListener("pagehide", onPageHide);
+    return () => window.removeEventListener("pagehide", onPageHide);
+  }, []);
+
+  // Halaman rekomendasi dicatat supaya muat ulang di sana kembali ke sana.
+  // Keluar ke chat sebelum tahap feedback menghapus catatannya (muat ulang di
+  // chat tetap ke halaman awal); sesudahnya catatan turun ke "chat" dan
+  // jawaban yang sudah ada dipertahankan.
+  useEffect(() => {
+    if (!convId || restoringFlow) return;
+    if (view === "recs" && !showSmelledPrompt) {
+      const current = readFeedbackFlow();
+      if (!(current?.conversation_id === convId && current.step === "smelled_prompt")) setFlowStep(convId, "recs");
+    } else if (view === "chat") {
+      const current = readFeedbackFlow();
+      if (current?.conversation_id !== convId) return;
+      if (current.answers || current.smelled_fragrance !== undefined) setFlowStep(convId, "chat");
+      else clearFeedbackFlow();
+    }
+  }, [view, convId, showSmelledPrompt, restoringFlow]);
 
   async function loadHistory(s: string) {
     const { data } = await supabase.from("conversations").select("id,title,created_at").eq("session_id", s).order("created_at", { ascending: false });
@@ -742,27 +773,30 @@ export default function AromatiqueApp() {
       if (!conv || feedbackError || (count ?? 0) > 0) { clearFeedbackFlow(); return; }
       const batches = await loadConversation(flow.conversation_id);
       if (batches === 0) { clearFeedbackFlow(); return; }
-      if (flow.step === "smelled_prompt") {
-        setView("recs");
-        setShowSmelledPrompt(true);
-      } else {
-        setSmelledFragrance(flow.smelled_fragrance);
-        if (flow.answers && flow.timing) {
-          const t = flow.timing;
-          const gap = Math.max(0, Date.now() - t.saved_at);
-          feedbackRef.current = flow.answers;
-          setFeedback(flow.answers);
-          fbOpenedAtRef.current = t.opened_at;
-          fbEventsRef.current = t.events;
-          fbPausedMsRef.current = t.paused_ms + gap;
-          fbPausedSinceRef.current = null;
-          fbPauseReasonRef.current = null;
-          fbHiddenMsRef.current = t.hidden_ms;
-          fbAwayMsRef.current = t.away_ms;
-          fbReloadMsRef.current = t.reload_ms + gap;
-          fbReloadsRef.current = t.reloads + 1;
-        }
+      if (flow.smelled_fragrance !== undefined) setSmelledFragrance(flow.smelled_fragrance);
+      if (flow.answers && flow.timing) {
+        const t = flow.timing;
+        const gap = Math.max(0, Date.now() - t.saved_at);
+        feedbackRef.current = flow.answers;
+        setFeedback(flow.answers);
+        fbOpenedAtRef.current = t.opened_at;
+        fbEventsRef.current = t.events;
+        fbPausedMsRef.current = t.paused_ms + gap;
+        fbPausedSinceRef.current = null;
+        fbPauseReasonRef.current = null;
+        fbHiddenMsRef.current = t.hidden_ms;
+        fbAwayMsRef.current = t.away_ms;
+        fbReloadMsRef.current = t.reload_ms + gap;
+        fbReloadsRef.current = t.reloads + 1;
+      }
+      if (flow.step === "chat") {
+        // loadConversation sudah membuka chat; jawaban di atas ikut pulih.
+      } else if (flow.step === "questionnaire") {
         setView("feedback");
+      } else {
+        setView("recs");
+        setShowSatisfied(false);
+        if (flow.step === "smelled_prompt") setShowSmelledPrompt(true);
       }
     } catch (error) {
       console.error(error);
@@ -1064,12 +1098,12 @@ export default function AromatiqueApp() {
   }
 
   function openSmelledPrompt() {
-    if (convId) writeFeedbackFlow({ conversation_id: convId, step: "smelled_prompt" });
+    if (convId) setFlowStep(convId, "smelled_prompt");
     setShowSmelledPrompt(true);
   }
 
   function answerSmelledPrompt(smelled: boolean) {
-    if (convId) writeFeedbackFlow({ conversation_id: convId, step: "questionnaire", smelled_fragrance: smelled });
+    if (convId) setFlowStep(convId, "questionnaire", { smelled_fragrance: smelled });
     setSmelledFragrance(smelled);
     setShowSmelledPrompt(false);
     setView("feedback");
